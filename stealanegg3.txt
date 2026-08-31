@@ -1,0 +1,1769 @@
+--[[
+    Steal an Egg — Utility Script
+    Language : Luau
+    Target   : Roblox client
+    Executor : any UNC-compatible executor
+               macOS (M-series): Macsploit / Hydrogen
+    Load     : paste into executor, Execute. Re-executing reloads cleanly.
+
+    Panel    : Auto Steal, Instant Steal, Rarity Filter, Remote Spy, Base.
+]]
+
+--==============================================================
+-- CLEAN RELOAD
+--==============================================================
+if getgenv().SAE_CLEANUP then
+    pcall(getgenv().SAE_CLEANUP)
+end
+
+--==============================================================
+-- SERVICES
+--==============================================================
+local Players       = game:GetService("Players")
+local RunService    = game:GetService("RunService")
+local TweenService  = game:GetService("TweenService")
+local UIS           = game:GetService("UserInputService")
+local VirtualUser   = game:GetService("VirtualUser")
+
+local lp = Players.LocalPlayer
+
+--==============================================================
+-- CONFIG
+--==============================================================
+local CFG = {
+    Keywords     = { "egg" },   -- name substrings that count as a target
+    PromptWords  = { "steal", "grab", "take", "collect", "pick" },
+    TravelSpeed  = 600,         -- studs/sec, driven by the slider
+    SpeedMin     = 300,         -- slider floor
+    SpeedMax     = 1500,        -- slider ceiling
+    SpeedStep    = 25,          -- slider snap increment
+    MinTweenTime = 0.06,        -- duration floor, ~4 frames at 60fps
+    MinFrames    = 4,           -- tween must span at least this many frames
+    MaxStudsPerFrame = 25,      -- per-frame displacement cap (=1500 at 60fps)
+    AdaptiveSpeed = true,       -- scale travel speed to real frame time
+    FollowLerp   = 14,          -- follow stiffness (higher = tighter)
+    FollowSpeed  = 260,         -- max studs/sec while following a carrier
+    SmoothBelow  = 45,          -- fps below this counts as low
+    HoverHeight  = 3.5,         -- how far above the egg we park
+    MaxDistance  = 800,         -- live search radius, driven by the slider
+    DistMin      = 300,         -- slider floor
+    DistMax      = 1500,        -- slider ceiling
+    DistStep     = 25,          -- slider snap increment
+    PhaseTravel  = true,        -- drop collisions during the tween only
+
+    -- normal (humanized) pacing
+    LoopDelay    = 0.35,
+    Jitter       = 0.25,
+    GrabHold     = 0.10,
+
+    -- instant pacing
+    InstantLoop  = 0.03,        -- gap between cycles, ~2 frames
+    PromptSpam   = 8,           -- retry fires before giving up on a target
+    SpamGap      = 0.02,        -- gap between retries
+    GateStrip    = 2.00,        -- how often to re-zero local cooldown values
+    SnapTravel   = false,       -- true = single-frame CFrame set (very loud)
+
+    -- camping a held egg
+    CampTimeout  = 25,          -- max seconds to wait on one held egg
+    CampTick     = 0.05,        -- follow + recheck rate while camping
+    CampOffset   = 0,           -- vertical offset; 0 = stand inside it
+    CampSnap     = 12,          -- beyond this we re-tween instead of nudging
+    SkipHeld     = 6,           -- ignore an egg this long after giving up
+    JumpOnFree   = false,       -- hop the instant it drops
+
+    -- bat: make the carrier drop it instead of out-waiting them
+    BatKeywords  = { "bat", "hammer", "club", "mallet", "bonk", "stun" },
+    BatRange     = 7,           -- studs to stand off the carrier
+    SwingGap     = 0.35,        -- seconds between swings
+    BonkTimeout  = 20,          -- give up the chase after this
+    BonkTick     = 0.05,        -- chase update rate
+    BatRemoteBlind = false,     -- blind-fire the tool's own remotes (guessy)
+
+    -- indexer budget. The workspace walk is chunked across frames so it
+    -- never spikes one; it yields after roughly this many instances.
+    ChunkSize    = 1500,
+    ReconcileGap = 20,          -- seconds between background rebuilds
+    RarityBudget = 120,         -- max descendants inspected per rarity probe
+}
+
+-- Rarity tiers, low to high, as this game actually names them.
+local RARITY_ORDER = {
+    "Common", "Uncommon", "Rare", "Epic", "Legendary",
+    "Mythic", "Cosmic", "Secret", "Eternal", "Divine",
+}
+
+local TOP_TIERS = { "Cosmic", "Secret", "Eternal", "Divine" }
+
+-- Selected-chip accent per tier, so the filter reads at a glance.
+local RARITY_COLORS = {
+    Common    = Color3.fromRGB(170, 175, 185),
+    Uncommon  = Color3.fromRGB(120, 220, 130),
+    Rare      = Color3.fromRGB( 90, 165, 255),
+    Epic      = Color3.fromRGB(190, 120, 255),
+    Legendary = Color3.fromRGB(255, 195,  60),
+    Mythic    = Color3.fromRGB(255, 110,  90),
+    Cosmic    = Color3.fromRGB(130, 100, 255),
+    Secret    = Color3.fromRGB(235, 235, 245),
+    Eternal   = Color3.fromRGB( 70, 230, 220),
+    Divine    = Color3.fromRGB(255, 240, 170),
+}
+
+-- ORDER MATTERS. Matching is substring-based and "uncommon" contains
+-- "common", so the longer, more specific words must be tested first
+-- or every Uncommon egg resolves as Common.
+local RARITY_MATCHES = {
+    { "uncommon",  "Uncommon"  },
+    { "legendary", "Legendary" },
+    { "legendry",  "Legendary" },
+    { "mythical",  "Mythic"    },
+    { "celestial", "Cosmic"    },
+    { "eternal",   "Eternal"   },
+    { "cosmic",    "Cosmic"    },
+    { "divine",    "Divine"    },
+    { "secret",    "Secret"    },
+    { "mythic",    "Mythic"    },
+    { "common",    "Common"    },
+    { "epic",      "Epic"      },
+    { "rare",      "Rare"      },
+}
+
+local state = {
+    autoSteal   = false,
+    instant     = true,                                 -- instant steal ON by default
+    camp        = true,                                 -- wait on held eggs
+    bat         = true,                                 -- bonk carriers first
+    batTool     = nil,                                  -- cached Tool
+    skipUntil   = setmetatable({}, { __mode = "k" }),   -- inst -> os.clock cutoff
+    spy         = false,
+    base        = nil,                                  -- CFrame of deposit spot
+    basePrompts = {},                                   -- cached prompts near base
+    rarities    = {},                                   -- { Legendary = true, ... }
+    conns       = {},
+    running     = true,
+    status      = "idle",
+    rarityCache = setmetatable({}, { __mode = "k" }),   -- inst -> tier or false
+    nameMemo    = nil,                                  -- set below, name -> bool
+    index       = {},                                   -- inst -> target record
+    indexCount  = 0,
+    indexing    = false,                                -- rebuild in progress
+    indexedAt   = 0,
+    gateSeen    = setmetatable({}, { __mode = "k" }),   -- instances already swept
+    gateTick    = 0,
+    dt          = 1 / 60,                               -- smoothed frame time
+    fps         = 60,
+    lastGrab    = nil,                                  -- os.clock of last success
+    interval    = nil,                                  -- measured gap between steals
+    lastStrip   = 0,
+}
+
+--==============================================================
+-- HELPERS
+--==============================================================
+local function track(conn)
+    table.insert(state.conns, conn)
+    return conn
+end
+
+--==============================================================
+-- FRAME TIME
+--   Everything that moves the character scales off this. The old code
+--   assumed 60fps: fixed 0.05s ticks and a fixed tween floor. At 30fps
+--   each of those covers twice the ground per replicated step, which is
+--   exactly what produces the correction snap.
+--==============================================================
+track(RunService.Heartbeat:Connect(function(dt)
+    -- smoothed, so one GC hitch doesn't swing the pacing
+    state.dt = state.dt * 0.9 + dt * 0.1
+    state.fps = 1 / math.max(state.dt, 1e-4)
+end))
+
+local function frameTime()
+    return math.clamp(state.dt, 1 / 240, 1 / 10)
+end
+
+local function lowFPS()
+    return state.fps < CFG.SmoothBelow
+end
+
+local function getChar() return lp.Character end
+
+local function getHRP()
+    local c = getChar()
+    return c and c:FindFirstChild("HumanoidRootPart")
+end
+
+local function getHum()
+    local c = getChar()
+    return c and c:FindFirstChildWhichIsA("Humanoid")
+end
+
+local function notify(text)
+    state.status = text
+    pcall(function()
+        game:GetService("StarterGui"):SetCore("SendNotification", {
+            Title    = "Steal an Egg",
+            Text     = tostring(text),
+            Duration = 4,
+        })
+    end)
+end
+
+-- Memoized. Instance names repeat hard across a workspace ("Part",
+-- "Handle", "Mesh", "Union"), and the old version allocated a fresh
+-- lowercased string for every one of ~40k instances on every scan.
+-- Now each distinct name string is lowered and tested exactly once.
+local nameMemo = { kw = {}, pw = {}, bat = {} }
+state.nameMemo = nameMemo
+
+local function matchesList(name, list, memo)
+    if type(name) ~= "string" then name = tostring(name) end
+    local hit = memo[name]
+    if hit ~= nil then return hit end
+
+    local s = name:lower()
+    local found = false
+    for _, k in ipairs(list) do
+        if s:find(k, 1, true) then
+            found = true
+            break
+        end
+    end
+
+    memo[name] = found
+    return found
+end
+
+local function isEggName(name)
+    return matchesList(name, CFG.Keywords, nameMemo.kw)
+end
+
+local function isStealText(name)
+    return matchesList(name, CFG.PromptWords, nameMemo.pw)
+end
+
+local function pivotOf(inst)
+    if inst:IsA("BasePart") then
+        return inst.Position
+    elseif inst:IsA("Model") then
+        if inst.PrimaryPart then return inst.PrimaryPart.Position end
+        local ok, cf = pcall(function() return inst:GetPivot() end)
+        if ok then return cf.Position end
+        local part = inst:FindFirstChildWhichIsA("BasePart", true)
+        if part then return part.Position end
+    end
+    return nil
+end
+
+--==============================================================
+-- HELD DETECTION
+--   A carried egg is either reparented into the thief (Tool or straight
+--   into the character model) or welded onto one of their limbs. Either
+--   way the prompt is dead until they let go, so firing at it is wasted
+--   work. Both cases are checked here.
+--==============================================================
+local function holderOf(inst)
+    local node = inst
+    for _ = 1, 8 do
+        if not node or node == workspace then break end
+        if node:IsA("Tool") or node:IsA("Accessory") then return node end
+        if node:IsA("Model") and node:FindFirstChildWhichIsA("Humanoid") then
+            return node
+        end
+        node = node.Parent
+    end
+
+    -- welded to a limb without being reparented
+    local part = inst:IsA("BasePart") and inst
+        or inst:FindFirstChildWhichIsA("BasePart", true)
+
+    if part then
+        local ok, joints = pcall(function() return part:GetJoints() end)
+        if ok and joints then
+            for _, j in ipairs(joints) do
+                local a, b = nil, nil
+                pcall(function() a, b = j.Part0, j.Part1 end)
+                for _, p in ipairs({ a, b }) do
+                    if p and p ~= part then
+                        local m = p:FindFirstAncestorOfClass("Model")
+                        if m and m:FindFirstChildWhichIsA("Humanoid") then
+                            return m
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return nil
+end
+
+local function isHeld(inst)
+    local holder = holderOf(inst)
+    if not holder then return false end
+    -- already ours: nothing to wait for
+    local c = getChar()
+    if c and (holder == c or holder:IsDescendantOf(c)) then return false end
+    return true
+end
+
+-- holderOf can hand back a Tool; this resolves up to the character
+local function charFromInstance(node)
+    while node and node ~= workspace do
+        if node:IsA("Model") and node:FindFirstChildWhichIsA("Humanoid") then
+            return node
+        end
+        node = node.Parent
+    end
+    return nil
+end
+
+local function holderChar(inst)
+    local holder = holderOf(inst)
+    if not holder then return nil end
+    local c = charFromInstance(holder)
+    if c and c == getChar() then return nil end
+    return c
+end
+
+--==============================================================
+-- RARITY RESOLUTION
+--   Games label rarity in one of four places. We check all of them,
+--   cheapest first, and cache the answer per instance so the steal
+--   loop isn't re-walking descendants every cycle.
+--==============================================================
+local function tierFromText(text)
+    if type(text) ~= "string" or text == "" then return nil end
+    local s = text:lower()
+    for _, pair in ipairs(RARITY_MATCHES) do
+        if s:find(pair[1], 1, true) then return pair[2] end
+    end
+    return nil
+end
+
+local function resolveRarity(inst)
+    for _, key in ipairs({ "Rarity", "rarity", "Tier", "Rank", "Type" }) do
+        local ok, v = pcall(function() return inst:GetAttribute(key) end)
+        if ok then
+            local t = tierFromText(v)
+            if t then return t end
+        end
+    end
+
+    local t = tierFromText(inst.Name)
+    if t then return t end
+
+    -- budgeted: some egg models carry hundreds of descendants, and the
+    -- rarity label is never buried deep. Cap the probe.
+    local kids = inst:GetDescendants()
+    local limit = math.min(#kids, CFG.RarityBudget)
+    for i = 1, limit do
+        local d = kids[i]
+        if d:IsA("TextLabel") or d:IsA("TextBox") then
+            t = tierFromText(d.Text)
+            if t then return t end
+        elseif d:IsA("StringValue") then
+            t = tierFromText(d.Value) or tierFromText(d.Name)
+            if t then return t end
+        end
+        t = tierFromText(d.Name)
+        if t then return t end
+    end
+
+    local p = inst.Parent
+    for _ = 1, 2 do
+        if not p or p == workspace then break end
+        t = tierFromText(p.Name)
+        if t then return t end
+        p = p.Parent
+    end
+
+    return nil
+end
+
+local function rarityOf(inst)
+    local cached = state.rarityCache[inst]
+    if cached ~= nil then
+        return cached or nil
+    end
+    local t = resolveRarity(inst)
+    state.rarityCache[inst] = t or false
+    return t
+end
+
+local function anyRaritySelected()
+    for _, v in pairs(state.rarities) do
+        if v then return true end
+    end
+    return false
+end
+
+local function selectedList()
+    local out = {}
+    for _, r in ipairs(RARITY_ORDER) do
+        if state.rarities[r] then table.insert(out, r) end
+    end
+    return out
+end
+
+--==============================================================
+-- TARGET INDEX
+--   Detection is two-pass: name-keyword match, and ProximityPrompt
+--   ActionText match. The prompt pass is what actually lands in these
+--   games, since the egg model name is often obfuscated.
+--
+--   The old version called workspace:GetDescendants() every 0.4s on
+--   the main thread. On a full server that's 20k-80k instances, and
+--   the walk arrives as one 20-80ms frame spike — a visible hitch.
+--
+--   Now: a chunked build that yields every CFG.ChunkSize instances so
+--   no single frame eats the whole walk, then the index is maintained
+--   incrementally through DescendantAdded / DescendantRemoving. Steady
+--   state is O(1) per world change instead of O(n) per scan. A slow
+--   background reconcile catches anything the events miss.
+--==============================================================
+local function candidateFrom(inst)
+    if inst:IsA("ProximityPrompt") then
+        local parent = inst.Parent
+        if isStealText(inst.ActionText)
+        or isEggName(inst.ObjectText)
+        or (parent and isEggName(parent.Name)) then
+            return parent, inst
+        end
+    elseif inst:IsA("Model") or inst:IsA("BasePart") then
+        if isEggName(inst.Name) then
+            return inst, inst:FindFirstChildWhichIsA("ProximityPrompt", true)
+        end
+    end
+    return nil, nil
+end
+
+local function makeRecord(candidate, prompt)
+    local pos = pivotOf(candidate)
+    if not pos then return nil end
+    return {
+        inst   = candidate,
+        pos    = pos,
+        prompt = prompt,
+        tier   = rarityOf(candidate),
+    }
+end
+
+local function indexRemove(inst)
+    if state.index[inst] then
+        state.index[inst] = nil
+        state.indexCount = state.indexCount - 1
+    end
+end
+
+local function indexAdd(inst)
+    local candidate, prompt = candidateFrom(inst)
+    if not candidate then return end
+
+    local existing = state.index[candidate]
+    if existing then
+        existing.prompt = existing.prompt or prompt
+        return
+    end
+
+    local c = getChar()
+    if c and candidate:IsDescendantOf(c) then return end
+
+    local rec = makeRecord(candidate, prompt)
+    if rec then
+        state.index[candidate] = rec
+        state.indexCount = state.indexCount + 1
+    end
+end
+
+-- iterative stack walk: no 40k-entry intermediate table, and it yields
+-- on a budget so the cost lands across ~10 frames instead of inside one
+local function rebuildIndex(yield)
+    local fresh, count = {}, 0
+    local stack, top = { workspace }, 1
+    local budget = CFG.ChunkSize
+    local char = getChar()
+
+    while top > 0 do
+        local node = stack[top]
+        stack[top] = nil
+        top = top - 1
+
+        local kids = node:GetChildren()
+        for i = 1, #kids do
+            local inst = kids[i]
+            local candidate, prompt = candidateFrom(inst)
+
+            if candidate and not fresh[candidate]
+               and not (char and candidate:IsDescendantOf(char)) then
+                local rec = makeRecord(candidate, prompt)
+                if rec then
+                    fresh[candidate] = rec
+                    count = count + 1
+                end
+            end
+
+            top = top + 1
+            stack[top] = inst
+        end
+
+        if yield then
+            budget = budget - #kids
+            if budget <= 0 then
+                budget = CFG.ChunkSize
+                task.wait()
+            end
+        end
+    end
+
+    -- swapped in wholesale, so a steal mid-rebuild still reads a valid index
+    state.index = fresh
+    state.indexCount = count
+    state.indexedAt = os.clock()
+    return count
+end
+
+local function collectTargets(ignoreFilter)
+    local filtering = (not ignoreFilter) and anyRaritySelected()
+    local out = {}
+
+    for inst, rec in pairs(state.index) do
+        if inst.Parent then
+            -- with a filter active, unlabeled eggs are skipped
+            if (not filtering) or (rec.tier and state.rarities[rec.tier]) then
+                rec.pos = pivotOf(inst) or rec.pos   -- refresh, eggs move
+                out[#out + 1] = rec
+            end
+        else
+            indexRemove(inst)
+        end
+    end
+
+    return out
+end
+
+local function nearestTarget()
+    local hrp = getHRP()
+    if not hrp then return nil end
+
+    -- squared compare in the loop, one sqrt at the end instead of one
+    -- Magnitude (and one Vector3 alloc) per target
+    local origin = hrp.Position
+    local best, bestSq = nil, CFG.MaxDistance * CFG.MaxDistance
+    local now = os.clock()
+
+    for _, t in ipairs(collectTargets()) do
+        local cutoff = state.skipUntil[t.inst]
+        local usable = true
+
+        if cutoff and now < cutoff then
+            usable = false                      -- gave up on this one recently
+        elseif not state.camp and isHeld(t.inst) then
+            usable = false                      -- carried, and camping is off
+        end
+
+        if usable then
+            local dx = origin.X - t.pos.X
+            local dy = origin.Y - t.pos.Y
+            local dz = origin.Z - t.pos.Z
+            local sq = dx * dx + dy * dy + dz * dz
+            if sq < bestSq then
+                best, bestSq = t, sq
+            end
+        end
+    end
+
+    if not best then return nil end
+    return best, math.sqrt(bestSq)
+end
+
+-- incremental maintenance: this is what replaces the periodic full scan
+track(workspace.DescendantAdded:Connect(function(inst)
+    if not state.indexing then
+        pcall(indexAdd, inst)
+    end
+end))
+
+track(workspace.DescendantRemoving:Connect(function(inst)
+    indexRemove(inst)
+end))
+
+-- initial build plus slow reconcile, both chunked
+task.spawn(function()
+    state.indexing = true
+    local ok, n = pcall(rebuildIndex, true)
+    state.indexing = false
+    state.status = ok and ("indexed %d targets"):format(n) or "index build failed"
+
+    while state.running do
+        task.wait(CFG.ReconcileGap)
+        if not state.running then break end
+        state.indexing = true
+        pcall(rebuildIndex, true)
+        state.indexing = false
+    end
+end)
+
+--==============================================================
+-- MOVEMENT
+--   Tween rather than a raw CFrame set. A single-frame position jump
+--   is the loudest thing you can do; a tween produces a continuous
+--   velocity curve that reads as travel.
+--==============================================================
+local phasing = false
+local phaseParts = nil
+
+-- walked once per trip instead of once per frame: the old version called
+-- GetDescendants() on the character inside a Stepped loop, 60x a second
+local function cachePhaseParts()
+    phaseParts = {}
+    local c = getChar()
+    if not c then return end
+    for _, p in ipairs(c:GetDescendants()) do
+        if p:IsA("BasePart") then
+            phaseParts[#phaseParts + 1] = p
+        end
+    end
+end
+
+local function setPhase(on)
+    if not CFG.PhaseTravel then return end
+    local c = getChar()
+    if not c then return end
+
+    if on then
+        cachePhaseParts()
+        phasing = true
+        return
+    end
+
+    phasing = false
+    for _, p in ipairs(phaseParts or {}) do
+        if p.Parent and p.Name ~= "HumanoidRootPart" then
+            p.CanCollide = true
+        end
+    end
+end
+
+-- collisions are only dropped for the duration of a tween, not persistently
+track(RunService.Stepped:Connect(function()
+    if not phasing or not phaseParts then return end
+    for i = 1, #phaseParts do
+        local p = phaseParts[i]
+        if p.Parent and p.CanCollide then
+            p.CanCollide = false
+        end
+    end
+end))
+
+local function moveTo(pos)
+    local hrp, hum = getHRP(), getHum()
+    if not hrp then return false end
+
+    local goal = CFrame.new(pos + Vector3.new(0, CFG.HoverHeight, 0))
+
+    -- snap mode: one-frame position set. Instant, and the single most
+    -- obvious movement signature you can produce. Off by default.
+    if CFG.SnapTravel then
+        setPhase(true)
+        if hum then hum.PlatformStand = true end
+        hrp.CFrame = goal
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        RunService.Heartbeat:Wait()
+        if hum then hum.PlatformStand = false end
+        setPhase(false)
+        return true
+    end
+
+    local dist = (hrp.Position - pos).Magnitude
+    local dt = frameTime()
+
+    -- The slider is studs per SECOND, but what replicates is studs per
+    -- FRAME. At 30fps a 1500 studs/s tween moves 50 studs per step
+    -- instead of 25, and the oversized delta is what gets corrected.
+    -- Cap the effective speed so per-frame displacement stays bounded
+    -- regardless of framerate.
+    local speed = CFG.TravelSpeed
+    if CFG.AdaptiveSpeed then
+        speed = math.min(speed, CFG.MaxStudsPerFrame / dt)
+    end
+
+    -- duration floor in FRAMES, not seconds: a tween spanning fewer than
+    -- a few frames has too few samples to read as motion
+    local minDur = math.max(CFG.MinTweenTime, CFG.MinFrames * dt)
+    local dur  = math.clamp(dist / speed, minDur, 15)
+
+    if hum then hum.PlatformStand = true end
+    setPhase(true)
+
+    local tw = TweenService:Create(
+        hrp,
+        TweenInfo.new(dur, Enum.EasingStyle.Quad, Enum.EasingDirection.InOut),
+        { CFrame = goal }
+    )
+    tw:Play()
+    tw.Completed:Wait()
+
+    setPhase(false)
+    if hum then hum.PlatformStand = false end
+    return true
+end
+
+--==============================================================
+-- DAMPED FOLLOW
+--   Used by camping and the bat chase. Frame-rate independent:
+--
+--       alpha = 1 - e^(-k * dt)
+--
+--   converges at the same real-world rate at 144fps or 24fps. A fixed
+--   Lerp alpha (the old approach) covers half the ground per second at
+--   30fps, so the gap widens and the next write arrives as a jerk —
+--   that's the snap-back.
+--
+--   Reported velocity is set to match the displacement rather than
+--   zeroed. Zeroing it every tick both fought the solver and left
+--   position and velocity contradicting each other.
+--==============================================================
+local function damp(goalCF, stiffness, speedCap)
+    local hrp = getHRP()
+    if not hrp then return end
+
+    local dt = frameTime()
+    local alpha = 1 - math.exp(-(stiffness or CFG.FollowLerp) * dt)
+    local wanted = hrp.CFrame:Lerp(goalCF, alpha)
+
+    -- hard clamp on per-frame displacement, so a hitch can't become a
+    -- 40-stud jump the server has to correct
+    local step = wanted.Position - hrp.Position
+    local budget = (speedCap or CFG.FollowSpeed) * dt
+    if step.Magnitude > budget then
+        local capped = hrp.Position + step.Unit * budget
+        wanted = CFrame.new(capped) * (wanted - wanted.Position)
+        step = capped - hrp.Position
+    end
+
+    hrp.CFrame = wanted
+    hrp.AssemblyLinearVelocity = step / dt
+end
+
+--==============================================================
+-- CLIENT-SIDE COOLDOWN STRIPPING
+--   Everything here lives on your machine: prompt hold time, local
+--   debounce values, UI countdown numbers. All of it goes to zero.
+--
+--   What is NOT here, because it cannot be: the server's own
+--   tick + cooldown check. If the game gates the steal server-side,
+--   it drops early requests regardless of what your client thinks.
+--   The interval probe in the loop tells you which one you're hitting.
+--==============================================================
+local COOLDOWN_WORDS = {
+    "cooldown", "debounce", "recharge", "nextsteal",
+    "stealdelay", "grabdelay", "reload", "canuse",
+}
+
+local function isCooldownName(name)
+    name = tostring(name):lower():gsub("[%s_%-]", "")
+    for _, w in ipairs(COOLDOWN_WORDS) do
+        if name:find(w, 1, true) then return true end
+    end
+    return false
+end
+
+local function openPrompt(p)
+    pcall(function()
+        p.HoldDuration = 0
+        p.Enabled = true
+        p.RequiresLineOfSight = false
+        p.MaxActivationDistance = math.max(p.MaxActivationDistance, 60)
+    end)
+end
+
+local function zeroCooldownsOn(root)
+    if not root then return end
+
+    local ok, attrs = pcall(function() return root:GetAttributes() end)
+    if ok and attrs then
+        for k, v in pairs(attrs) do
+            if type(v) == "number" and v > 0 and isCooldownName(k) then
+                pcall(function() root:SetAttribute(k, 0) end)
+            end
+        end
+    end
+
+    -- gateSeen memo: PlayerGui alone can be thousands of instances and
+    -- re-testing all of them every pass was pure waste. Anything that
+    -- can never be a gate is marked and skipped forever. Values and
+    -- prompts stay unmarked, since the game can reset those.
+    local seen = state.gateSeen
+    for _, d in ipairs(root:GetDescendants()) do
+        if not seen[d] then
+            if d:IsA("NumberValue") or d:IsA("IntValue") then
+                if isCooldownName(d.Name) then
+                    if d.Value > 0 then pcall(function() d.Value = 0 end) end
+                else
+                    seen[d] = true
+                end
+            elseif d:IsA("ProximityPrompt") then
+                openPrompt(d)
+            else
+                seen[d] = true
+            end
+        end
+    end
+end
+
+-- throttled: character + player containers hold the local gates
+local function stripLocalGates(force)
+    local now = os.clock()
+    if not force and (now - state.lastStrip) < CFG.GateStrip then return end
+    state.lastStrip = now
+
+    zeroCooldownsOn(getChar())
+    zeroCooldownsOn(lp)
+
+    -- PlayerGui is the expensive one, so it only gets swept on demand
+    -- or every fourth pass rather than every time
+    state.gateTick = state.gateTick + 1
+    if force or (state.gateTick % 4) == 1 then
+        local pg = lp:FindFirstChild("PlayerGui")
+        if pg then zeroCooldownsOn(pg) end
+    end
+end
+
+--==============================================================
+-- GRAB
+--==============================================================
+local function targetGone(inst)
+    if not inst or not inst.Parent then return true end
+    local c = getChar()
+    if c and inst:IsDescendantOf(c) then return true end
+    local bp = lp:FindFirstChild("Backpack")
+    if bp and inst:IsDescendantOf(bp) then return true end
+    return false
+end
+
+local function grab(t)
+    local prompt = t.prompt or t.inst:FindFirstChildWhichIsA("ProximityPrompt", true)
+
+    if prompt and fireproximityprompt then
+        local oldHold = prompt.HoldDuration
+        local oldDist = prompt.MaxActivationDistance
+        local oldLOS  = prompt.RequiresLineOfSight
+
+        openPrompt(prompt)
+        if state.instant then zeroCooldownsOn(t.inst) end
+
+        local fires = state.instant and CFG.PromptSpam or 1
+        local used, hit = 0, false
+
+        for i = 1, fires do
+            used = i
+            pcall(fireproximityprompt, prompt)
+
+            if not state.instant then
+                task.wait(0.05)
+                hit = true
+                break
+            end
+
+            -- confirm rather than assume: if the egg left the world or
+            -- landed on us, the steal landed and we stop firing
+            if targetGone(t.inst) then
+                hit = true
+                break
+            end
+            task.wait(CFG.SpamGap)
+        end
+
+        pcall(function()
+            prompt.HoldDuration = oldHold
+            prompt.MaxActivationDistance = oldDist
+            prompt.RequiresLineOfSight = oldLOS
+        end)
+
+        if hit then
+            return true, (used > 1) and ("prompt x" .. used) or "prompt"
+        end
+        return false, "prompt x" .. used .. " rejected"
+    end
+
+    local part = t.inst:IsA("BasePart") and t.inst
+        or t.inst:FindFirstChildWhichIsA("BasePart", true)
+
+    if part and firetouchinterest then
+        local hrp = getHRP()
+        if hrp then
+            local reps = state.instant and 3 or 1
+            for _ = 1, reps do
+                pcall(firetouchinterest, hrp, part, 0)
+                task.wait(state.instant and 0.01 or 0.06)
+                pcall(firetouchinterest, hrp, part, 1)
+                if targetGone(t.inst) then return true, "touch" end
+            end
+            return true, "touch"
+        end
+    end
+
+    if part then
+        -- last resort: physical contact, let the server's own touch fire
+        moveTo(part.Position)
+        return true, "contact"
+    end
+
+    return false, "none"
+end
+
+local function deposit()
+    if not state.base then return end
+    moveTo(state.base.Position)
+    if not state.instant then task.wait(0.15) end
+
+    -- cached from Set Base Here, so this doesn't re-walk the workspace
+    local fired = false
+    for _, p in ipairs(state.basePrompts) do
+        if p.Parent and fireproximityprompt then
+            openPrompt(p)
+            pcall(fireproximityprompt, p)
+            fired = true
+        end
+    end
+    if fired then return end
+
+    local hrp = getHRP()
+    if not hrp then return end
+    for _, inst in ipairs(workspace:GetDescendants()) do
+        if inst:IsA("ProximityPrompt") and inst.Parent then
+            local p = pivotOf(inst.Parent)
+            if p and (p - hrp.Position).Magnitude < 25 and fireproximityprompt then
+                openPrompt(inst)
+                pcall(fireproximityprompt, inst)
+            end
+        end
+    end
+end
+
+--==============================================================
+-- CAMPING
+--   Park inside the egg and track it while someone carries it around,
+--   then take it the moment it comes free. Collisions stay off for the
+--   duration so the holder's body can't shove us off the pickup.
+--==============================================================
+local function stickTo(pos)
+    local hrp, hum = getHRP(), getHum()
+    if not hrp then return end
+
+    local goalPos = pos + Vector3.new(0, CFG.CampOffset, 0)
+    local d = (hrp.Position - goalPos).Magnitude
+
+    -- far means they ran off: re-tween rather than crawl across the gap
+    if d > CFG.CampSnap then
+        moveTo(pos)
+        return
+    end
+
+    if hum then hum.PlatformStand = true end
+    -- keep our own orientation, just converge on the position
+    damp(CFrame.new(goalPos) * (hrp.CFrame - hrp.Position))
+end
+
+local function campUntilFree(t)
+    local deadline = os.clock() + CFG.CampTimeout
+    local hum = getHum()
+
+    setPhase(true)
+
+    while state.running and state.autoSteal do
+        if not t.inst.Parent then break end             -- consumed or deleted
+        if os.clock() > deadline then break end
+
+        local pos = pivotOf(t.inst)
+        if pos then t.pos = pos end
+        stickTo(t.pos)
+
+        if not isHeld(t.inst) then
+            setPhase(false)
+            if hum then hum.PlatformStand = false end
+            if CFG.JumpOnFree and hum then
+                pcall(function()
+                    hum:ChangeState(Enum.HumanoidStateType.Jumping)
+                end)
+            end
+            return true
+        end
+
+        state.status = ("camping %s  %ds left")
+            :format(t.tier or "egg", math.max(0, math.floor(deadline - os.clock())))
+        task.wait(math.max(CFG.CampTick, frameTime()))
+    end
+
+    setPhase(false)
+    if hum then hum.PlatformStand = false end
+    return false
+end
+
+--==============================================================
+-- BAT
+--   Genre standard: whack the carrier and they drop what they hold.
+--   Faster than out-waiting them, and it works on someone who has no
+--   intention of putting the egg down.
+--
+--   Three activation paths, because tools are wired differently game
+--   to game. Activate() comes first and is usually enough on its own:
+--   the tool's own LocalScript is listening for it and will fire
+--   whatever remote the game actually uses, so we never guess the
+--   protocol.
+--==============================================================
+local function findBat()
+    local function scan(root)
+        if not root then return nil end
+        for _, d in ipairs(root:GetChildren()) do
+            if d:IsA("Tool") and matchesList(d.Name, CFG.BatKeywords, nameMemo.bat) then
+                return d
+            end
+        end
+        return nil
+    end
+    return scan(getChar()) or scan(lp:FindFirstChild("Backpack"))
+end
+
+local function ensureBat()
+    local tool = state.batTool
+    if not (tool and tool.Parent) then
+        tool = findBat()
+        state.batTool = tool
+    end
+    if not tool then return nil end
+
+    local hum, c = getHum(), getChar()
+    if hum and c and tool.Parent ~= c then
+        pcall(function() hum:EquipTool(tool) end)
+    end
+    return tool
+end
+
+local HIT_PARTS = { "HumanoidRootPart", "UpperTorso", "Torso", "Head", "LowerTorso" }
+
+local function swing(tool, holder)
+    -- 1. the tool's own activation path
+    pcall(function() tool:Activate() end)
+
+    -- 2. many bats register the hit through the handle's Touched signal
+    local handle = tool:FindFirstChild("Handle")
+        or tool:FindFirstChildWhichIsA("BasePart")
+
+    if handle and firetouchinterest then
+        for _, name in ipairs(HIT_PARTS) do
+            local part = holder:FindFirstChild(name)
+            if part then
+                pcall(firetouchinterest, handle, part, 0)
+                task.wait()
+                pcall(firetouchinterest, handle, part, 1)
+            end
+        end
+    end
+
+    -- 3. opt-in only: the argument shape here is a guess. Use Remote
+    --    Spy, swing once by hand, and wire the real call instead.
+    if CFG.BatRemoteBlind then
+        for _, d in ipairs(tool:GetDescendants()) do
+            if d:IsA("RemoteEvent") then
+                pcall(function() d:FireServer(holder) end)
+            end
+        end
+    end
+end
+
+-- park just outside them and face them, so the swing arc actually lands
+local function closeOn(holder)
+    local hrp = getHRP()
+    local thrp = holder:FindFirstChild("HumanoidRootPart")
+        or holder:FindFirstChildWhichIsA("BasePart")
+    if not (hrp and thrp) then return end
+
+    local away = hrp.Position - thrp.Position
+    away = Vector3.new(away.X, 0, away.Z)
+    if away.Magnitude < 0.1 then away = Vector3.new(0, 0, 1) end
+
+    local stand = thrp.Position + away.Unit * CFG.BatRange
+
+    if (hrp.Position - stand).Magnitude > CFG.CampSnap then
+        moveTo(stand)
+        return
+    end
+
+    local hum = getHum()
+    if hum then hum.PlatformStand = true end
+    -- position and facing both converge; rotation is not distance-checked
+    -- so it can be stiffer than the translation
+    damp(CFrame.lookAt(stand, thrp.Position))
+end
+
+local function chaseAndBonk(t)
+    local tool = ensureBat()
+    if not tool then return false, "no bat found" end
+
+    local deadline = os.clock() + CFG.BonkTimeout
+    local nextSwing, swings = 0, 0
+    local hum = getHum()
+
+    setPhase(true)
+
+    while state.running and state.autoSteal do
+        if not t.inst.Parent then break end
+        if os.clock() > deadline then break end
+
+        -- checked before swinging, so the drop is caught immediately
+        if not isHeld(t.inst) then
+            setPhase(false)
+            if hum then hum.PlatformStand = false end
+            return true, ("dropped after %d swing(s)"):format(swings)
+        end
+
+        local holder = holderChar(t.inst)
+        if holder then
+            closeOn(holder)
+            if os.clock() >= nextSwing then
+                swing(tool, holder)
+                swings = swings + 1
+                nextSwing = os.clock() + CFG.SwingGap
+                state.status = ("bonking %s  x%d"):format(holder.Name, swings)
+            end
+        end
+
+        task.wait(math.max(CFG.BonkTick, frameTime()))
+    end
+
+    setPhase(false)
+    if hum then hum.PlatformStand = false end
+    return false, "bonk timed out"
+end
+
+--==============================================================
+-- REMOTE SPY
+--   Run it, steal one egg by hand, and the remote that carries the
+--   steal is whatever lands in the console at that moment.
+--==============================================================
+local spyOriginal
+local function startSpy()
+    if spyOriginal then return end
+    local ok, err = pcall(function()
+        spyOriginal = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+            local method = getnamecallmethod()
+            if state.spy and not checkcaller()
+               and (method == "FireServer" or method == "InvokeServer") then
+                local args, parts = { ... }, {}
+                for i, v in ipairs(args) do
+                    parts[i] = string.format("[%d] %s = %s", i, typeof(v), tostring(v))
+                end
+                print(("[SAE SPY] %s:%s()  path=%s\n    %s")
+                    :format(self.ClassName, method, self:GetFullName(),
+                            #parts > 0 and table.concat(parts, "\n    ") or "(no args)"))
+            end
+            return spyOriginal(self, ...)
+        end))
+    end)
+    if not ok then
+        notify("spy unsupported: " .. tostring(err))
+    end
+end
+
+--==============================================================
+-- MAIN LOOP
+--==============================================================
+task.spawn(function()
+    while state.running do
+        task.wait(state.instant and CFG.InstantLoop
+                                 or (CFG.LoopDelay + math.random() * CFG.Jitter))
+
+        if state.autoSteal then
+            pcall(function()
+                if state.instant then stripLocalGates() end
+
+                local t, dist = nearestTarget()
+                if not t then
+                    state.status = anyRaritySelected()
+                        and ("no " .. table.concat(selectedList(), "/") .. " nearby")
+                        or "no targets"
+                    return
+                end
+
+                state.status = ("%s @ %dst"):format(t.tier or "unknown", math.floor(dist))
+                moveTo(t.pos)
+                if not state.instant then task.wait(CFG.GrabHold) end
+
+                -- in someone's hands: bonk first, out-wait second
+                if isHeld(t.inst) then
+                    local freed = false
+
+                    if state.bat then
+                        local ok, why = chaseAndBonk(t)
+                        freed = ok
+                        if not ok then state.status = why end
+                    end
+
+                    if not freed and state.camp then
+                        freed = campUntilFree(t)
+                    end
+
+                    if not freed then
+                        state.skipUntil[t.inst] = os.clock() + CFG.SkipHeld
+                        return
+                    end
+                end
+
+                local ok, how = grab(t)
+
+                if ok then
+                    -- interval probe: the real gap between landed steals.
+                    -- near InstantLoop means nothing is gating you.
+                    -- a flat repeating number means a server cooldown.
+                    local now = os.clock()
+                    if state.lastGrab then
+                        state.interval = now - state.lastGrab
+                    end
+                    state.lastGrab = now
+
+                    state.status = ("got %s (%s)%s"):format(
+                        t.tier or "unknown", how,
+                        state.interval and (" d" .. string.format("%.2fs", state.interval)) or "")
+
+                    -- no rescan needed: DescendantRemoving already pulled
+                    -- the stolen egg out of the index
+
+                    if state.base then
+                        if not state.instant then task.wait(0.1) end
+                        deposit()
+                    end
+                else
+                    state.status = how
+                end
+            end)
+        end
+    end
+end)
+
+-- anti-AFK
+track(lp.Idled:Connect(function()
+    VirtualUser:CaptureController()
+    VirtualUser:ClickButton2(Vector2.new())
+end))
+
+--==============================================================
+-- GUI
+--==============================================================
+local gui = Instance.new("ScreenGui")
+gui.Name = "SAE_UI"
+gui.ResetOnSpawn = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.Parent = (gethui and gethui()) or lp:WaitForChild("PlayerGui")
+
+local main = Instance.new("Frame")
+main.Size = UDim2.fromOffset(252, 412)
+main.Position = UDim2.new(0, 24, 0.5, -206)
+main.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
+main.BorderSizePixel = 0
+main.Active = true
+main.Parent = gui
+Instance.new("UICorner", main).CornerRadius = UDim.new(0, 10)
+
+local stroke = Instance.new("UIStroke", main)
+stroke.Color = Color3.fromRGB(60, 60, 70)
+stroke.Thickness = 1
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, 0, 0, 34)
+title.BackgroundTransparency = 1
+title.Text = "  Steal an Egg"
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.TextColor3 = Color3.fromRGB(255, 205, 60)
+title.Font = Enum.Font.GothamBold
+title.TextSize = 15
+title.Parent = main
+
+local status = Instance.new("TextLabel")
+status.Size = UDim2.new(1, -20, 0, 18)
+status.Position = UDim2.new(0, 10, 1, -24)
+status.BackgroundTransparency = 1
+status.Text = "idle"
+status.TextTruncate = Enum.TextTruncate.AtEnd
+status.TextXAlignment = Enum.TextXAlignment.Left
+status.TextColor3 = Color3.fromRGB(140, 140, 150)
+status.Font = Enum.Font.Gotham
+status.TextSize = 11
+status.Parent = main
+
+local list = Instance.new("ScrollingFrame")
+list.Size = UDim2.new(1, -20, 1, -66)
+list.Position = UDim2.new(0, 10, 0, 36)
+list.BackgroundTransparency = 1
+list.BorderSizePixel = 0
+list.ScrollBarThickness = 3
+list.ScrollBarImageColor3 = Color3.fromRGB(90, 90, 100)
+list.CanvasSize = UDim2.new()
+list.AutomaticCanvasSize = Enum.AutomaticSize.Y
+list.Parent = main
+
+local layout = Instance.new("UIListLayout", list)
+layout.Padding = UDim.new(0, 6)
+layout.SortOrder = Enum.SortOrder.LayoutOrder
+
+local order = 0
+local function nextOrder()
+    order = order + 1
+    return order
+end
+
+local function mkToggle(text, key, onChange)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, -4, 0, 30)
+    btn.LayoutOrder = nextOrder()
+    btn.BackgroundColor3 = Color3.fromRGB(32, 32, 38)
+    btn.BorderSizePixel = 0
+    btn.TextXAlignment = Enum.TextXAlignment.Left
+    btn.Font = Enum.Font.Gotham
+    btn.TextSize = 12
+    btn.AutoButtonColor = false
+    btn.Text = ""
+    btn.Parent = list
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+
+    local function render()
+        local on = state[key]
+        btn.Text = "  " .. text .. (on and "   [ON]" or "   [OFF]")
+        btn.BackgroundColor3 = on and Color3.fromRGB(48, 62, 44) or Color3.fromRGB(32, 32, 38)
+        btn.TextColor3 = on and Color3.fromRGB(160, 240, 150) or Color3.fromRGB(210, 210, 220)
+    end
+
+    btn.MouseButton1Click:Connect(function()
+        state[key] = not state[key]
+        render()
+        if onChange then onChange(state[key]) end
+    end)
+
+    render()
+    return btn
+end
+
+local function mkButton(text, fn)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, -4, 0, 30)
+    btn.LayoutOrder = nextOrder()
+    btn.BackgroundColor3 = Color3.fromRGB(38, 38, 48)
+    btn.BorderSizePixel = 0
+    btn.Text = "  " .. text
+    btn.TextXAlignment = Enum.TextXAlignment.Left
+    btn.TextColor3 = Color3.fromRGB(210, 210, 220)
+    btn.Font = Enum.Font.Gotham
+    btn.TextSize = 12
+    btn.Parent = list
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+    btn.MouseButton1Click:Connect(function() pcall(fn) end)
+    return btn
+end
+
+local function mkHeader(text)
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -4, 0, 16)
+    lbl.LayoutOrder = nextOrder()
+    lbl.BackgroundTransparency = 1
+    lbl.Text = "  " .. text
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.TextColor3 = Color3.fromRGB(110, 110, 125)
+    lbl.Font = Enum.Font.GothamBold
+    lbl.TextSize = 10
+    lbl.Parent = list
+    return lbl
+end
+
+-- Slider. The hit area is a TextButton rather than a Frame on purpose:
+-- buttons consume the input, so dragging the handle doesn't also drag
+-- the whole panel out from under you.
+local function mkSlider(text, unit, minV, maxV, step, get, set)
+    local holder = Instance.new("Frame")
+    holder.Size = UDim2.new(1, -4, 0, 44)
+    holder.LayoutOrder = nextOrder()
+    holder.BackgroundColor3 = Color3.fromRGB(32, 32, 38)
+    holder.BorderSizePixel = 0
+    holder.Parent = list
+    Instance.new("UICorner", holder).CornerRadius = UDim.new(0, 6)
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -16, 0, 16)
+    lbl.Position = UDim2.new(0, 8, 0, 5)
+    lbl.BackgroundTransparency = 1
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Font = Enum.Font.Gotham
+    lbl.TextSize = 11
+    lbl.TextColor3 = Color3.fromRGB(210, 210, 220)
+    lbl.Parent = holder
+
+    local hit = Instance.new("TextButton")
+    hit.Size = UDim2.new(1, -16, 0, 18)
+    hit.Position = UDim2.new(0, 8, 0, 22)
+    hit.BackgroundTransparency = 1
+    hit.Text = ""
+    hit.AutoButtonColor = false
+    hit.Parent = holder
+
+    -- named 'bar', not 'track': there's a module-level track(conn) helper
+    -- for connection cleanup, and shadowing it here would break the
+    -- track(UIS...) calls further down.
+    local bar = Instance.new("Frame")
+    bar.Size = UDim2.new(1, 0, 0, 6)
+    bar.Position = UDim2.new(0, 0, 0.5, -3)
+    bar.BackgroundColor3 = Color3.fromRGB(55, 55, 65)
+    bar.BorderSizePixel = 0
+    bar.Parent = hit
+    Instance.new("UICorner", bar).CornerRadius = UDim.new(1, 0)
+
+    local fill = Instance.new("Frame")
+    fill.Size = UDim2.new(0, 0, 1, 0)
+    fill.BackgroundColor3 = Color3.fromRGB(255, 205, 60)
+    fill.BorderSizePixel = 0
+    fill.Parent = bar
+    Instance.new("UICorner", fill).CornerRadius = UDim.new(1, 0)
+
+    local knob = Instance.new("Frame")
+    knob.Size = UDim2.fromOffset(13, 13)
+    knob.AnchorPoint = Vector2.new(0.5, 0.5)
+    knob.BackgroundColor3 = Color3.fromRGB(245, 245, 250)
+    knob.BorderSizePixel = 0
+    knob.ZIndex = 2
+    knob.Parent = bar
+    Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
+
+    local function render()
+        local v = get()
+        local a = (v - minV) / (maxV - minV)
+        a = math.clamp(a, 0, 1)
+        fill.Size = UDim2.new(a, 0, 1, 0)
+        knob.Position = UDim2.new(a, 0, 0.5, 0)
+        lbl.Text = ("%s   %d %s"):format(text, v, unit)
+    end
+
+    local function setFromX(px)
+        local w = math.max(bar.AbsoluteSize.X, 1)
+        local a = math.clamp((px - bar.AbsolutePosition.X) / w, 0, 1)
+        local raw = minV + a * (maxV - minV)
+        local snapped = math.clamp(math.floor(raw / step + 0.5) * step, minV, maxV)
+        set(snapped)
+        render()
+    end
+
+    local dragging = false
+
+    hit.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1
+        or i.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            setFromX(i.Position.X)
+        end
+    end)
+
+    hit.InputEnded:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1
+        or i.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end)
+
+    track(UIS.InputChanged:Connect(function(i)
+        if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement
+                      or i.UserInputType == Enum.UserInputType.Touch) then
+            setFromX(i.Position.X)
+        end
+    end))
+
+    track(UIS.InputEnded:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1
+        or i.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end))
+
+    render()
+    return render
+end
+
+--------------------------------------------------------------
+mkToggle("Auto Steal", "autoSteal")
+
+mkToggle("Instant Steal", "instant", function(on)
+    if on then
+        stripLocalGates(true)
+        notify("instant: local cooldowns zeroed")
+    else
+        notify("instant off — humanized pacing")
+    end
+end)
+
+mkToggle("Bat Carriers", "bat", function(on)
+    if on then
+        local tool = findBat()
+        notify(tool and ("bat: " .. tool.Name) or "no bat in inventory")
+    else
+        notify("bat off — will out-wait carriers instead")
+    end
+end)
+
+mkToggle("Camp Held Eggs", "camp", function(on)
+    notify(on and "camping: will wait for the drop"
+                or "camping off: held eggs skipped")
+end)
+
+mkHeader("TRAVEL SPEED")
+
+mkSlider("Speed", "studs/s", CFG.SpeedMin, CFG.SpeedMax, CFG.SpeedStep,
+    function() return CFG.TravelSpeed end,
+    function(v) CFG.TravelSpeed = v end)
+
+mkHeader("SEARCH RADIUS")
+
+mkSlider("Range", "studs", CFG.DistMin, CFG.DistMax, CFG.DistStep,
+    function() return CFG.MaxDistance end,
+    function(v) CFG.MaxDistance = v end)
+
+mkHeader("RARITY FILTER — none picked = steal any")
+
+local RARITY_ROWS = math.ceil(#RARITY_ORDER / 2)
+
+local rarityBox = Instance.new("Frame")
+rarityBox.Size = UDim2.new(1, -4, 0, RARITY_ROWS * 26 + (RARITY_ROWS - 1) * 5)
+rarityBox.LayoutOrder = nextOrder()
+rarityBox.BackgroundTransparency = 1
+rarityBox.Parent = list
+
+local grid = Instance.new("UIGridLayout", rarityBox)
+grid.CellSize = UDim2.new(0.5, -3, 0, 26)
+grid.CellPadding = UDim2.new(0, 6, 0, 5)
+grid.SortOrder = Enum.SortOrder.LayoutOrder
+
+local rarityChips = {}
+
+local function mkRarityChip(name, idx)
+    local btn = Instance.new("TextButton")
+    btn.LayoutOrder = idx
+    btn.BackgroundColor3 = Color3.fromRGB(32, 32, 38)
+    btn.BorderSizePixel = 0
+    btn.Text = name
+    btn.TextColor3 = Color3.fromRGB(190, 190, 200)
+    btn.Font = Enum.Font.Gotham
+    btn.TextSize = 11
+    btn.AutoButtonColor = false
+    btn.Parent = rarityBox
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 5)
+
+    local accent = RARITY_COLORS[name] or Color3.fromRGB(255, 205, 60)
+
+    local function render()
+        local on = state.rarities[name]
+        btn.BackgroundColor3 = on and accent:Lerp(Color3.fromRGB(20, 20, 24), 0.72)
+                                   or Color3.fromRGB(32, 32, 38)
+        btn.TextColor3 = on and accent or Color3.fromRGB(150, 150, 160)
+    end
+
+    btn.MouseButton1Click:Connect(function()
+        state.rarities[name] = not state.rarities[name] or nil
+        render()
+        local sel = selectedList()
+        notify(#sel == 0 and "filter off — any rarity"
+                          or ("filter: " .. table.concat(sel, ", ")))
+    end)
+
+    rarityChips[name] = render
+    render()
+end
+
+for i, name in ipairs(RARITY_ORDER) do
+    mkRarityChip(name, i)
+end
+
+local function renderChips()
+    for _, render in pairs(rarityChips) do render() end
+end
+
+mkButton("Top Tiers Only", function()
+    state.rarities = {}
+    for _, r in ipairs(TOP_TIERS) do state.rarities[r] = true end
+    renderChips()
+    notify("filter: " .. table.concat(TOP_TIERS, ", "))
+end)
+
+mkButton("Clear Rarity Filter", function()
+    state.rarities = {}
+    renderChips()
+    notify("filter off — any rarity")
+end)
+
+mkHeader("BASE")
+
+mkButton("Set Base Here", function()
+    local hrp = getHRP()
+    if not hrp then return end
+    state.base = hrp.CFrame
+
+    -- cache the deposit prompts once so the steal cycle never has to
+    -- re-walk the workspace looking for them
+    state.basePrompts = {}
+    for _, inst in ipairs(workspace:GetDescendants()) do
+        if inst:IsA("ProximityPrompt") and inst.Parent then
+            local p = pivotOf(inst.Parent)
+            if p and (p - hrp.Position).Magnitude < 25 then
+                table.insert(state.basePrompts, inst)
+            end
+        end
+    end
+    notify(("base set — %d prompt(s) cached"):format(#state.basePrompts))
+end)
+
+mkButton("Clear Base", function()
+    state.base = nil
+    state.basePrompts = {}
+    notify("base cleared")
+end)
+
+mkHeader("DEBUG")
+
+mkToggle("Remote Spy", "spy", function(on)
+    if on then startSpy() end
+end)
+
+mkButton("Find Bat", function()
+    state.batTool = nil
+    nameMemo.bat = {}
+    local tool = findBat()
+    if tool then
+        notify(("bat: %s  (in %s)"):format(tool.Name, tool.Parent and tool.Parent.Name or "?"))
+    else
+        local names = {}
+        local bp = lp:FindFirstChild("Backpack")
+        for _, root in ipairs({ getChar(), bp }) do
+            if root then
+                for _, d in ipairs(root:GetChildren()) do
+                    if d:IsA("Tool") then names[#names + 1] = d.Name end
+                end
+            end
+        end
+        local msg = #names > 0
+            and ("no match. tools held: " .. table.concat(names, ", "))
+            or "no tools in character or backpack"
+        print("[SAE] " .. msg)
+        notify(msg)
+    end
+end)
+
+mkButton("Perf Check", function()
+    local dt = frameTime()
+    local eff = CFG.TravelSpeed
+    if CFG.AdaptiveSpeed then
+        eff = math.min(eff, CFG.MaxStudsPerFrame / dt)
+    end
+    local msg = ("%.0f fps  |  slider %d  ->  effective %d studs/s  |  %.0f studs/frame%s")
+        :format(state.fps, CFG.TravelSpeed, eff, eff * dt,
+                lowFPS() and "  [LOW FPS SMOOTHING]" or "")
+    print("[SAE] " .. msg)
+    notify(msg)
+end)
+
+mkButton("Steal Interval", function()
+    local msg = state.interval
+        and ("last gap %.2fs  (instant loop is %.2fs)"):format(state.interval, CFG.InstantLoop)
+        or "no steals measured yet"
+    print("[SAE] " .. msg)
+    notify(msg)
+end)
+
+mkButton("Scan Rarities", function()
+    local all = collectTargets(true)
+    local tally, unknown = {}, 0
+    for _, t in ipairs(all) do
+        if t.tier then
+            tally[t.tier] = (tally[t.tier] or 0) + 1
+        else
+            unknown = unknown + 1
+        end
+    end
+    local parts = {}
+    for _, r in ipairs(RARITY_ORDER) do
+        if tally[r] then table.insert(parts, r .. ":" .. tally[r]) end
+    end
+    if unknown > 0 then table.insert(parts, "unlabeled:" .. unknown) end
+    local msg = ("%d targets  %s"):format(#all,
+        #parts > 0 and table.concat(parts, "  ") or "(none classified)")
+    print("[SAE] " .. msg)
+    notify(msg)
+end)
+
+mkButton("Rebuild Index", function()
+    state.rarityCache = setmetatable({}, { __mode = "k" })
+    state.gateSeen = setmetatable({}, { __mode = "k" })
+    nameMemo.kw, nameMemo.pw, nameMemo.bat = {}, {}, {}
+    task.spawn(function()
+        state.indexing = true
+        local ok, n = pcall(rebuildIndex, true)
+        state.indexing = false
+        notify(ok and ("index rebuilt — %d targets"):format(n) or "rebuild failed")
+    end)
+end)
+
+mkButton("Unload", function()
+    if getgenv().SAE_CLEANUP then getgenv().SAE_CLEANUP() end
+end)
+
+--------------------------------------------------------------
+task.spawn(function()
+    while state.running do
+        task.wait(0.2)
+        status.Text = state.status
+    end
+end)
+
+-- drag
+do
+    local dragging, dragStart, startPos
+    main.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1
+        or i.UserInputType == Enum.UserInputType.Touch then
+            dragging, dragStart, startPos = true, i.Position, main.Position
+        end
+    end)
+    main.InputEnded:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1
+        or i.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end)
+    track(UIS.InputChanged:Connect(function(i)
+        if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement
+                      or i.UserInputType == Enum.UserInputType.Touch) then
+            local d = i.Position - dragStart
+            main.Position = UDim2.new(
+                startPos.X.Scale, startPos.X.Offset + d.X,
+                startPos.Y.Scale, startPos.Y.Offset + d.Y
+            )
+        end
+    end))
+end
+
+--==============================================================
+-- CLEANUP
+--==============================================================
+getgenv().SAE_CLEANUP = function()
+    state.running   = false
+    state.autoSteal = false
+    state.spy       = false
+    phasing         = false
+    local c = getChar()
+    if c then
+        for _, p in ipairs(c:GetDescendants()) do
+            if p:IsA("BasePart") and p.Name ~= "HumanoidRootPart" then
+                p.CanCollide = true
+            end
+        end
+    end
+    for _, conn in ipairs(state.conns) do pcall(function() conn:Disconnect() end) end
+    state.conns = {}
+    if gui then gui:Destroy() end
+    getgenv().SAE_CLEANUP = nil
+end
+
+notify("loaded — building target index in background")
